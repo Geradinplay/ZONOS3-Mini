@@ -31,11 +31,19 @@ jobs:
       - name: Install CUDA toolkit 12.8 build components
         shell: pwsh
         run: |
-          $url = 'https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe'
-          curl.exe -L --fail --retry 3 -o cuda-installer.exe $url
-          if ((Get-Item cuda-installer.exe).Length -lt 10MB) { throw 'CUDA network installer download failed' }
-          $components = 'nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 visual_studio_integration_12.8'
-          $process = Start-Process .\cuda-installer.exe -ArgumentList "-s $components" -Wait -PassThru
+          # The small network bootstrapper can wait indefinitely for component
+          # downloads. Use NVIDIA's self-contained installer and cap both phases.
+          $url = 'https://developer.download.nvidia.com/compute/cuda/12.8.1/local_installers/cuda_12.8.1_572.61_windows.exe'
+          curl.exe -L --fail --retry 3 --retry-all-errors --max-time 1800 -o cuda-installer.exe $url
+          if ($LASTEXITCODE -ne 0 -or (Get-Item cuda-installer.exe).Length -lt 1GB) {
+            throw 'CUDA local installer download failed'
+          }
+          $components = 'nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8'
+          $process = Start-Process .\cuda-installer.exe -ArgumentList "-s $components" -PassThru
+          if (-not $process.WaitForExit(1800000)) {
+            $process.Kill($true)
+            throw 'CUDA installer exceeded 30 minutes'
+          }
           if ($process.ExitCode -ne 0) { throw "CUDA installer exited with $($process.ExitCode)" }
           $cuda = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8'
           if (-not (Test-Path "$cuda\bin\nvcc.exe")) { throw 'nvcc.exe was not installed' }
