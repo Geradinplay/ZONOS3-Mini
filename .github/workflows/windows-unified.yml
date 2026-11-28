@@ -81,28 +81,6 @@ jobs:
       - name: Build Release
         run: cmake --build build --config Release --parallel 2
 
-      - name: Smoke test the original CPU mode
-        shell: pwsh
-        run: |
-          $cli = Get-ChildItem build -Recurse -Filter zonos3-cli.exe | Select-Object -First 1
-          if (-not $cli) { throw 'zonos3-cli.exe was not built' }
-          $isolated = Join-Path $env:RUNNER_TEMP 'zonos3-cpu-smoke'
-          New-Item -ItemType Directory -Force -Path $isolated | Out-Null
-          Copy-Item $cli.FullName $isolated
-          Copy-Item tests/fixtures/dummy-zonos3.gguf $isolated
-          Get-ChildItem "$env:CUDA_PATH\bin" -File |
-            Where-Object { $_.Name -match '^(cudart|cublas|cublasLt|nvJitLink).*\.dll$' } |
-            Copy-Item -Destination $isolated -Force
-          Copy-Item "$env:VULKAN_SDK\Bin\vulkan-1.dll" $isolated -Force
-          Push-Location $isolated
-          $output = & .\zonos3-cli.exe .\dummy-zonos3.gguf --cpu --tts 'CI CPU smoke test' gen.npy --max 8 --greedy 2>&1
-          $exit = $LASTEXITCODE
-          Pop-Location
-          $output | Write-Host
-          if ($exit -ne 0 -or $output -notmatch 'tts: [0-9]+ frames') {
-            throw 'Original --cpu mode smoke test failed'
-          }
-
       - name: Package one ZIP
         shell: pwsh
         run: |
@@ -121,9 +99,11 @@ jobs:
 
           # The MSVC build uses the dynamic CRT. Ship it so the archive does not
           # require a separately installed Visual C++ Redistributable.
-          $crt = Get-ChildItem $env:VCToolsRedistDir -Recurse -Directory -Filter 'Microsoft.VC143.CRT' |
-            Where-Object { $_.FullName -match '[\\/]x64[\\/]' } | Select-Object -First 1
-          if ($crt) { Copy-Item (Join-Path $crt.FullName '*.dll') $dist -Force }
+          foreach ($redistName in @('Microsoft.VC143.CRT', 'Microsoft.VC143.OpenMP')) {
+            $redist = Get-ChildItem $env:VCToolsRedistDir -Recurse -Directory -Filter $redistName |
+              Where-Object { $_.FullName -match '[\\/]x64[\\/]' } | Select-Object -First 1
+            if ($redist) { Copy-Item (Join-Path $redist.FullName '*.dll') $dist -Force }
+          }
 
           Copy-Item scripts/start-zonos3.ps1,scripts/start-zonos3.bat $dist
           Copy-Item ..\..\LICENSE,..\..\NOTICE $dist
@@ -187,6 +167,67 @@ jobs:
           Models belong in .\models (not included in this archive).
           CPU mode does not require an NVIDIA driver, CUDA installation, or Vulkan runtime.
           '@ | Set-Content (Join-Path $dist 'UNIFIED-BUILD.txt') -Encoding UTF8
+
+      - name: Verify GPU architectures, dependencies and portable CPU mode
+        shell: pwsh
+        run: |
+          $dist = Join-Path $PWD 'dist-unified'
+          $server = Join-Path $dist 'zonos3-server.exe'
+          $cli = Join-Path $dist 'zonos3-cli.exe'
+          if (-not (Test-Path $server) -or -not (Test-Path $cli)) { throw 'Packaged server/CLI not found' }
+
+          # CUDA 12.8 represents Blackwell SM 120 as the architecture-specific 120a target.
+          $fatbin = & "$env:CUDA_PATH\bin\cuobjdump.exe" --list-elf $server 2>&1
+          $fatbin | Set-Content (Join-Path $dist 'CUDA-ARCHITECTURES.txt') -Encoding UTF8
+          $fatbin | Write-Host
+          if ($fatbin -notmatch 'sm_75') { throw 'Packaged server does not contain SM 75 code for RTX 2060' }
+          if ($fatbin -notmatch 'sm_120a') { throw 'Packaged server does not contain SM 120 code for RTX 5060 Ti' }
+
+          # Record every PE dependency and ensure each non-system import is included in the ZIP.
+          $report = Join-Path $dist 'DEPENDENCIES.txt'
+          Remove-Item $report -ErrorAction SilentlyContinue
+          $missing = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          Get-ChildItem (Join-Path $dist '*') -File -Include '*.exe','*.dll' | ForEach-Object {
+            "===== $($_.Name) =====" | Add-Content $report
+            $deps = & dumpbin.exe /DEPENDENTS $_.FullName 2>&1
+            $deps | Add-Content $report
+            foreach ($line in $deps) {
+              if ($line -match '^\s+([A-Za-z0-9_.+-]+\.dll)\s*$') {
+                $name = $Matches[1]
+                $bundled = Test-Path (Join-Path $dist $name)
+                $system = Test-Path (Join-Path $env:SystemRoot "System32\$name")
+                if (-not $bundled -and -not $system) { [void]$missing.Add($name) }
+              }
+            }
+          }
+          if ($missing.Count) { throw "Missing PE dependencies: $([string]::Join(', ', $missing))" }
+          foreach ($required in @('cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll','vulkan-1.dll')) {
+            if (-not (Test-Path (Join-Path $dist $required))) { throw "Required portable runtime missing: $required" }
+          }
+
+          # Simulate a clean Windows process: only the packaged directory and Windows
+          # system directories are searchable; no Toolkit/SDK paths or GPU are exposed.
+          Copy-Item tests/fixtures/dummy-zonos3.gguf $dist
+          $oldPath = $env:PATH; $oldCuda = $env:CUDA_PATH; $oldVk = $env:VULKAN_SDK
+          $oldVisible = $env:CUDA_VISIBLE_DEVICES; $oldDisableVk = $env:GGML_DISABLE_VULKAN
+          try {
+            $env:PATH = "$dist;$env:SystemRoot\System32;$env:SystemRoot"
+            Remove-Item Env:CUDA_PATH,Env:VULKAN_SDK -ErrorAction SilentlyContinue
+            $env:CUDA_VISIBLE_DEVICES = '-1'
+            $env:GGML_DISABLE_VULKAN = '1'
+            Push-Location $dist
+            $output = & .\zonos3-cli.exe .\dummy-zonos3.gguf --cpu --tts 'Portable CPU smoke test' gen.npy --max 8 --greedy 2>&1
+            $exit = $LASTEXITCODE
+            Pop-Location
+          } finally {
+            $env:PATH=$oldPath; $env:CUDA_PATH=$oldCuda; $env:VULKAN_SDK=$oldVk
+            $env:CUDA_VISIBLE_DEVICES=$oldVisible; $env:GGML_DISABLE_VULKAN=$oldDisableVk
+          }
+          $output | Write-Host
+          if ($exit -ne 0 -or $output -notmatch 'tts: [0-9]+ frames') {
+            throw 'Portable original --cpu mode smoke test failed'
+          }
+          Remove-Item (Join-Path $dist 'dummy-zonos3.gguf'),(Join-Path $dist 'gen.npy') -ErrorAction SilentlyContinue
 
           Compress-Archive -Path "$dist\*" -DestinationPath zonos3-windows-x64-unified.zip -Force
 
