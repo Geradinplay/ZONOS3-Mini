@@ -1,0 +1,146 @@
+name: Windows unified GGML release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['unified-v*']
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    working-directory: servers/ggml
+
+jobs:
+  windows-x64-unified:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch required submodules
+        working-directory: .
+        run: git submodule update --init servers/ggml/ggml third_party/fusealign-multilingual third_party/zyphra-textnorm
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install CUDA toolkit 12.8
+        uses: Jimver/cuda-toolkit@v0.2.28
+        with:
+          cuda: '12.8.1'
+          method: network
+
+      - name: Cache Vulkan SDK
+        id: vulkan-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\VulkanSDK\1.4.313.2
+          key: vulkan-sdk-1.4.313.2
+
+      - name: Install Vulkan SDK
+        if: steps.vulkan-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ver = '1.4.313.2'
+          curl.exe -L --fail -o VulkanSDK.exe "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkansdk-windows-X64-$ver.exe"
+          if ((Get-Item VulkanSDK.exe).Length -lt 50MB) { throw 'Vulkan SDK download failed' }
+          .\VulkanSDK.exe --accept-licenses --default-answer --confirm-command install
+
+      - name: Set Vulkan SDK environment
+        shell: pwsh
+        run: |
+          $ver = '1.4.313.2'
+          "VULKAN_SDK=C:\VulkanSDK\$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "C:\VulkanSDK\$ver\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Configure unified dynamic-backend build
+        shell: pwsh
+        run: |
+          cmake -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_AVX2=ON `
+            -DGGML_CUDA=ON `
+            -DGGML_VULKAN=ON `
+            '-DCMAKE_CUDA_ARCHITECTURES=75;86;89;120' `
+            '-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler'
+
+      - name: Build Release
+        run: cmake --build build --config Release --parallel 2
+
+      - name: Smoke test CPU without optional GPU backends
+        shell: pwsh
+        run: |
+          $bin = (Get-ChildItem build -Recurse -Filter zonos3-server.exe | Select-Object -First 1).Directory.FullName
+          if (-not $bin) { throw 'zonos3-server.exe was not built' }
+          $isolated = Join-Path $env:RUNNER_TEMP 'zonos3-cpu-smoke'
+          New-Item -ItemType Directory -Force -Path $isolated | Out-Null
+          Copy-Item (Join-Path $bin 'zonos3-server.exe') $isolated
+          Get-ChildItem $bin -Filter 'ggml*.dll' |
+            Where-Object { $_.Name -notmatch 'cuda|vulkan' } |
+            Copy-Item -Destination $isolated
+          $output = & (Join-Path $isolated 'zonos3-server.exe') --list-devices 2>&1
+          $output | Write-Host
+          if ($LASTEXITCODE -ne 0 -or $output -notmatch 'backend=cpu') {
+            throw 'CPU-only dynamic backend smoke test failed'
+          }
+
+      - name: Package one ZIP
+        shell: pwsh
+        run: |
+          $dist = Join-Path $PWD 'dist-unified'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Get-ChildItem build -Recurse -File -Include '*.exe','*.dll' |
+            Where-Object { $_.FullName -notmatch '[\\/]CMakeFiles[\\/]' } |
+            ForEach-Object { Copy-Item $_.FullName (Join-Path $dist $_.Name) -Force }
+
+          # CUDA user-mode runtime is bundled. nvcuda.dll remains supplied by the NVIDIA driver;
+          # failure to load it is harmless when CPU or Vulkan is selected.
+          Get-ChildItem "$env:CUDA_PATH\bin" -File |
+            Where-Object { $_.Name -match '^(cudart|cublas|cublasLt|nvJitLink).*\.dll$' } |
+            Copy-Item -Destination $dist -Force
+
+          Copy-Item scripts/start-zonos3.ps1,scripts/start-zonos3.bat $dist
+          Copy-Item ..\..\LICENSE,..\..\NOTICE $dist
+          Copy-Item ..\..\studio\dist (Join-Path $dist 'studio') -Recurse
+          Copy-Item ..\..\assets\default_voices (Join-Path $dist 'default_voices') -Recurse
+          Copy-Item ..\..\assets\laci_heads (Join-Path $dist 'laci_heads') -Recurse
+          New-Item -ItemType Directory -Force -Path (Join-Path $dist 'python') | Out-Null
+          Copy-Item ..\..\model\src\zonos3 (Join-Path $dist 'python\zonos3') -Recurse
+          Copy-Item ..\..\third_party\fusealign-multilingual\fusealign_hub (Join-Path $dist 'python\fusealign_hub') -Recurse
+
+          @'
+          ZONOS3 Mini unified Windows x64 build
+
+          List devices:
+            zonos3-server.exe --list-devices
+
+          Select a backend/device:
+            start-zonos3.bat -Backend cpu
+            start-zonos3.bat -Backend cuda -Device 0
+            start-zonos3.bat -Backend vulkan -Device 0
+
+          Models belong in .\models (not included in this archive).
+          CPU mode does not require an NVIDIA driver, CUDA installation, or Vulkan runtime.
+          '@ | Set-Content (Join-Path $dist 'UNIFIED-BUILD.txt') -Encoding UTF8
+
+          Compress-Archive -Path "$dist\*" -DestinationPath zonos3-windows-x64-unified.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zonos3-windows-x64-unified
+          path: servers/ggml/zonos3-windows-x64-unified.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/unified-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: servers/ggml/zonos3-windows-x64-unified.zip
+          generate_release_notes: true
