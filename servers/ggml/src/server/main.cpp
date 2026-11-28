@@ -29,7 +29,6 @@
 #include "server/workers.h"
 
 #include "exe-path.h"
-#include "backend-device.h"
 #include "model-paths.h"
 #include "server-embed.h"
 
@@ -64,9 +63,6 @@ void usage(const char * a0) {
             "  --host H            bind address (default 127.0.0.1)\n"
             "  --port P            port (default 1919; 0 picks a free ephemeral port)\n"
             "  --gpu | --cpu       backend (default: gpu on Apple Silicon, cpu elsewhere)\n"
-            "  --backend NAME      explicit backend: auto, cpu, cuda or vulkan\n"
-            "  --device N          device ordinal within the selected backend (default 0)\n"
-            "  --list-devices      list dynamically loaded GGML devices and exit\n"
             "  --zac-cpu           run the ZAC decoders on CPU even with --gpu (isolates the backbone graph)\n"
             "  --zac-gpu           run the ZAC decoders on GPU independently of --cpu\n"
             "  --max N             max frames per request (default %d, ~%ds; shrunk to the slot rows a prompt leaves)\n"
@@ -120,10 +116,6 @@ bool env_int(const char * name, int dflt, int & out) {
 }
 
 int server_run(int argc, char ** argv, zonos3_server_ctl * ctl) {
-    if (argc == 2 && !strcmp(argv[1], "--list-devices")) {
-        zonos3_backend_print_devices();
-        return 0;
-    }
     if (argc < 2) {
         usage(argv[0]);
         return 1;
@@ -138,8 +130,6 @@ int server_run(int argc, char ** argv, zonos3_server_ctl * ctl) {
     int port = 1919;
     bool zac_cpu = false;
     bool zac_gpu = false;
-    std::string requested_backend = "auto";
-    int requested_device = 0;
     auto value = [&](int & i) -> const char * { return i + 1 < argc ? argv[++i] : nullptr; };
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -163,14 +153,8 @@ int server_run(int argc, char ** argv, zonos3_server_ctl * ctl) {
             s.laci_heads[lang] = spec.substr(eq + 1);
         } else if (a == "--host" && has_value) host = value(i);
         else if (a == "--port" && has_value) port = atoi(value(i));
-        else if (a == "--gpu") { s.use_gpu = true; requested_backend = "auto"; }
-        else if (a == "--cpu") { s.use_gpu = false; requested_backend = "cpu"; }
-        else if (a == "--backend" && has_value) {
-            requested_backend = value(i);
-            const std::string normalized = zonos3_backend_lower(requested_backend);
-            s.use_gpu = normalized != "cpu";
-        }
-        else if (a == "--device" && has_value) requested_device = atoi(value(i));
+        else if (a == "--gpu") s.use_gpu = true;
+        else if (a == "--cpu") s.use_gpu = false;
         else if (a == "--zac-cpu") { zac_cpu = true; zac_gpu = false; }
         else if (a == "--zac-gpu") { zac_cpu = false; zac_gpu = true; }
         else if (a == "--max" && has_value) s.max_frames = atoi(value(i));
@@ -209,14 +193,6 @@ int server_run(int argc, char ** argv, zonos3_server_ctl * ctl) {
         else if (a == "--studio-dir" && has_value) s.studio_dir = value(i);
         else {
             usage(argv[0]);
-            return 1;
-        }
-    }
-    {
-        std::string backend_error;
-        if (!zonos3_backend_configure(requested_backend, requested_device, backend_error)) {
-            fprintf(stderr, "error: %s\n", backend_error.c_str());
-            zonos3_backend_print_devices(stderr);
             return 1;
         }
     }

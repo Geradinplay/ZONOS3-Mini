@@ -65,14 +65,12 @@ jobs:
           "VULKAN_SDK=C:\VulkanSDK\$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
           "C:\VulkanSDK\$ver\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
-      - name: Configure unified dynamic-backend build
+      - name: Configure unified built-in-backend build
         shell: pwsh
         run: |
           cmake -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DBUILD_SHARED_LIBS=ON `
-            -DGGML_BACKEND_DL=ON `
-            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DBUILD_SHARED_LIBS=OFF `
             -DGGML_NATIVE=OFF `
             -DGGML_AVX2=ON `
             -DGGML_CUDA=ON `
@@ -83,21 +81,26 @@ jobs:
       - name: Build Release
         run: cmake --build build --config Release --parallel 2
 
-      - name: Smoke test CPU without optional GPU backends
+      - name: Smoke test the original CPU mode
         shell: pwsh
         run: |
-          $bin = (Get-ChildItem build -Recurse -Filter zonos3-server.exe | Select-Object -First 1).Directory.FullName
-          if (-not $bin) { throw 'zonos3-server.exe was not built' }
+          $cli = Get-ChildItem build -Recurse -Filter zonos3-cli.exe | Select-Object -First 1
+          if (-not $cli) { throw 'zonos3-cli.exe was not built' }
           $isolated = Join-Path $env:RUNNER_TEMP 'zonos3-cpu-smoke'
           New-Item -ItemType Directory -Force -Path $isolated | Out-Null
-          Copy-Item (Join-Path $bin 'zonos3-server.exe') $isolated
-          Get-ChildItem $bin -Filter 'ggml*.dll' |
-            Where-Object { $_.Name -notmatch 'cuda|vulkan' } |
-            Copy-Item -Destination $isolated
-          $output = & (Join-Path $isolated 'zonos3-server.exe') --list-devices 2>&1
+          Copy-Item $cli.FullName $isolated
+          Copy-Item tests/fixtures/dummy-zonos3.gguf $isolated
+          Get-ChildItem "$env:CUDA_PATH\bin" -File |
+            Where-Object { $_.Name -match '^(cudart|cublas|cublasLt|nvJitLink).*\.dll$' } |
+            Copy-Item -Destination $isolated -Force
+          Copy-Item "$env:VULKAN_SDK\Bin\vulkan-1.dll" $isolated -Force
+          Push-Location $isolated
+          $output = & .\zonos3-cli.exe .\dummy-zonos3.gguf --cpu --tts 'CI CPU smoke test' gen.npy --max 8 --greedy 2>&1
+          $exit = $LASTEXITCODE
+          Pop-Location
           $output | Write-Host
-          if ($LASTEXITCODE -ne 0 -or $output -notmatch 'backend=cpu') {
-            throw 'CPU-only dynamic backend smoke test failed'
+          if ($exit -ne 0 -or $output -notmatch 'tts: [0-9]+ frames') {
+            throw 'Original --cpu mode smoke test failed'
           }
 
       - name: Package one ZIP
@@ -114,6 +117,13 @@ jobs:
           Get-ChildItem "$env:CUDA_PATH\bin" -File |
             Where-Object { $_.Name -match '^(cudart|cublas|cublasLt|nvJitLink).*\.dll$' } |
             Copy-Item -Destination $dist -Force
+          Copy-Item "$env:VULKAN_SDK\Bin\vulkan-1.dll" $dist -Force
+
+          # The MSVC build uses the dynamic CRT. Ship it so the archive does not
+          # require a separately installed Visual C++ Redistributable.
+          $crt = Get-ChildItem $env:VCToolsRedistDir -Recurse -Directory -Filter 'Microsoft.VC143.CRT' |
+            Where-Object { $_.FullName -match '[\\/]x64[\\/]' } | Select-Object -First 1
+          if ($crt) { Copy-Item (Join-Path $crt.FullName '*.dll') $dist -Force }
 
           Copy-Item scripts/start-zonos3.ps1,scripts/start-zonos3.bat $dist
           Copy-Item ..\..\LICENSE,..\..\NOTICE $dist
@@ -124,16 +134,55 @@ jobs:
           Copy-Item ..\..\model\src\zonos3 (Join-Path $dist 'python\zonos3') -Recurse
           Copy-Item ..\..\third_party\fusealign-multilingual\fusealign_hub (Join-Path $dist 'python\fusealign_hub') -Recurse
 
+          # Packaging-only launcher. It uses the original server's --cpu/--gpu
+          # switches and GGML's documented visibility environment variables.
+          @'
+          param(
+            [ValidateSet('auto','cpu','cuda','vulkan')][string]$Backend = 'auto',
+            [ValidateRange(0,32)][int]$Device = 0,
+            [Parameter(ValueFromRemainingArguments=$true)][string[]]$Remaining
+          )
+          $oldCuda = $env:CUDA_VISIBLE_DEVICES
+          $oldVk = $env:GGML_VK_VISIBLE_DEVICES
+          $oldDisableVk = $env:GGML_DISABLE_VULKAN
+          try {
+            switch ($Backend) {
+              'cpu' { & "$PSScriptRoot\start-zonos3.ps1" -Cpu @Remaining }
+              'cuda' {
+                $env:CUDA_VISIBLE_DEVICES = "$Device"
+                $env:GGML_DISABLE_VULKAN = '1'
+                & "$PSScriptRoot\start-zonos3.ps1" -Gpu @Remaining
+              }
+              'vulkan' {
+                $env:CUDA_VISIBLE_DEVICES = '-1'
+                $env:GGML_VK_VISIBLE_DEVICES = "$Device"
+                Remove-Item Env:GGML_DISABLE_VULKAN -ErrorAction SilentlyContinue
+                & "$PSScriptRoot\start-zonos3.ps1" -Gpu @Remaining
+              }
+              default { & "$PSScriptRoot\start-zonos3.ps1" -Gpu @Remaining }
+            }
+            exit $LASTEXITCODE
+          } finally {
+            $env:CUDA_VISIBLE_DEVICES = $oldCuda
+            $env:GGML_VK_VISIBLE_DEVICES = $oldVk
+            $env:GGML_DISABLE_VULKAN = $oldDisableVk
+          }
+          '@ | Set-Content (Join-Path $dist 'start-zonos3-unified.ps1') -Encoding UTF8
+          '@echo off
+          powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-zonos3-unified.ps1" %*
+          if errorlevel 1 pause
+          ' | Set-Content (Join-Path $dist 'start-zonos3-unified.bat') -Encoding ASCII
+
           @'
           ZONOS3 Mini unified Windows x64 build
 
-          List devices:
-            zonos3-server.exe --list-devices
+          Select a backend/device through the packaging launcher:
+            start-zonos3-unified.bat -Backend cpu
+            start-zonos3-unified.bat -Backend cuda -Device 0
+            start-zonos3-unified.bat -Backend vulkan -Device 0
 
-          Select a backend/device:
-            start-zonos3.bat -Backend cpu
-            start-zonos3.bat -Backend cuda -Device 0
-            start-zonos3.bat -Backend vulkan -Device 0
+          The original server is unchanged. The wrapper maps these options to
+          --cpu/--gpu, CUDA_VISIBLE_DEVICES and GGML_VK_VISIBLE_DEVICES.
 
           Models belong in .\models (not included in this archive).
           CPU mode does not require an NVIDIA driver, CUDA installation, or Vulkan runtime.

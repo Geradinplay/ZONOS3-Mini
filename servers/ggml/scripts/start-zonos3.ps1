@@ -6,8 +6,6 @@ param(
     [string]$Zac,
     [switch]$Cpu,
     [switch]$Gpu,
-    [ValidateSet('auto', 'cpu', 'cuda', 'vulkan')][string]$Backend,
-    [int]$Device = 0,
     [string]$BindHost,
     [int]$Port,
     [switch]$Yes,
@@ -42,8 +40,6 @@ usage: start-zonos3.bat [options] [extra zonos3-server args]
   -Zac Z       default decoder file models/Z.gguf (default zac-keep2, the keep2 decoder; zac = the full-size one);
                the other of zac-keep2.gguf / zac.gguf, when present, is served too (requests pick it by id)
   -Cpu | -Gpu  backend (archive default: $GPU_DEFAULT)
-  -Backend B   explicit backend: auto, cpu, cuda or vulkan
-  -Device N    device ordinal within the selected backend (default 0)
   -BindHost H  bind address (default 127.0.0.1)
   -Port P      port (default 1919)
   -Yes         don't ask before fetching ffmpeg
@@ -159,9 +155,7 @@ foreach ($companion in @('spk-encoder', 'zac-encoder', 'ssl-teacher')) {
         $srvArgs += @("--$companion", (Join-Path $ModelDir "$companion.gguf"))
     }
 }
-if ($Backend) {
-    $srvArgs += @('--backend', $Backend, '--device', $Device)
-} elseif ($GpuMode -eq 'gpu') { $srvArgs += @('--gpu', '--device', $Device) } else { $srvArgs += '--cpu' }
+if ($GpuMode -eq 'gpu') { $srvArgs += '--gpu' } else { $srvArgs += '--cpu' }
 if ($ExtraArgs) { $srvArgs += $ExtraArgs }
 
 # PS 5.1 joins -ArgumentList elements with spaces without quoting; quote them ourselves
