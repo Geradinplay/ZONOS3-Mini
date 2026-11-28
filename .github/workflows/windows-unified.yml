@@ -33,6 +33,10 @@ jobs:
         with:
           cuda: '12.8.1'
           method: network
+          # actions/cache now rejects the installer's not-yet-created cache path
+          # on the Node 24 runner. The toolkit is installed once for this release.
+          use-github-cache: false
+          use-local-cache: false
 
       - name: Cache Vulkan SDK
         id: vulkan-cache
