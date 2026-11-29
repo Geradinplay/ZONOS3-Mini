@@ -55,7 +55,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\VulkanSDK\1.4.313.2
-          key: vulkan-sdk-1.4.313.2
+          key: vulkan-sdk-1.4.313.2-with-loader
 
       - name: Install Vulkan SDK
         if: steps.vulkan-cache.outputs.cache-hit != 'true'
@@ -65,6 +65,10 @@ jobs:
           curl.exe -L --fail -o VulkanSDK.exe "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkansdk-windows-X64-$ver.exe"
           if ((Get-Item VulkanSDK.exe).Length -lt 50MB) { throw 'Vulkan SDK download failed' }
           .\VulkanSDK.exe --accept-licenses --default-answer --confirm-command install
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK installer exited with $LASTEXITCODE" }
+          $loader = Join-Path $env:SystemRoot 'System32\vulkan-1.dll'
+          if (-not (Test-Path $loader)) { throw 'Vulkan SDK installer did not install the x64 runtime loader' }
+          Copy-Item $loader "C:\VulkanSDK\$ver\Bin\vulkan-1.dll" -Force
 
       - name: Set Vulkan SDK environment
         shell: pwsh
@@ -103,7 +107,14 @@ jobs:
           Get-ChildItem "$env:CUDA_PATH\bin" -File |
             Where-Object { $_.Name -match '^(cudart|cublas|cublasLt|nvJitLink).*\.dll$' } |
             Copy-Item -Destination $dist -Force
-          Copy-Item "$env:VULKAN_SDK\Bin\vulkan-1.dll" $dist -Force
+          # The SDK installer puts the loader in System32; the workflow also
+          # stores a copy in the SDK cache so restored runners remain portable.
+          $vulkanLoader = Join-Path $env:VULKAN_SDK 'Bin\vulkan-1.dll'
+          if (-not (Test-Path $vulkanLoader)) {
+            $vulkanLoader = Join-Path $env:SystemRoot 'System32\vulkan-1.dll'
+          }
+          if (-not (Test-Path $vulkanLoader)) { throw 'Vulkan x64 runtime loader was not installed' }
+          Copy-Item $vulkanLoader $dist -Force
 
           # The MSVC build uses the dynamic CRT. Ship it so the archive does not
           # require a separately installed Visual C++ Redistributable.
