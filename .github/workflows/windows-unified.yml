@@ -27,6 +27,13 @@ jobs:
         with:
           arch: x64
 
+      - name: Identify MSVC toolchain
+        id: msvc
+        shell: pwsh
+        run: |
+          "id=vs-$env:VisualStudioVersion-msvc-$env:VCToolsVersion" |
+            Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Resolve ggml submodule revision
         id: ggml
         shell: bash
@@ -105,23 +112,13 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: servers/ggml/build
-          key: win-unified-build-v1-${{ steps.ggml.outputs.sha }}-${{ hashFiles('servers/ggml/src/**', 'servers/ggml/CMakeLists.txt', '.github/workflows/windows-unified.yml') }}
+          key: win-unified-build-v2-${{ steps.msvc.outputs.id }}-${{ steps.ggml.outputs.sha }}-${{ hashFiles('servers/ggml/src/**', 'servers/ggml/CMakeLists.txt', '.github/workflows/windows-unified.yml') }}
           restore-keys: |
-            win-unified-build-v1-${{ steps.ggml.outputs.sha }}-
-            win-vulkan-build-v2-${{ steps.ggml.outputs.sha }}-
+            win-unified-build-v2-${{ steps.msvc.outputs.id }}-${{ steps.ggml.outputs.sha }}-
 
       - name: Configure unified built-in-backend build
         shell: pwsh
         run: |
-          # Build-tree caches can originate from a runner image with a different
-          # absolute MSVC path. Keep reusable outputs, but force compiler discovery.
-          if (Test-Path build) {
-            Get-ChildItem build -Recurse -File -Filter 'CMakeCache.txt' |
-              Remove-Item -Force -ErrorAction SilentlyContinue
-            Get-ChildItem build -Recurse -File -Include `
-                'CMakeCCompiler.cmake','CMakeCXXCompiler.cmake','CMakeCUDACompiler.cmake' |
-                Remove-Item -Force -ErrorAction SilentlyContinue
-          }
           cmake -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DBUILD_SHARED_LIBS=OFF `
