@@ -15,6 +15,7 @@ defaults:
 jobs:
   windows-x64-unified:
     runs-on: windows-2022
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -26,7 +27,28 @@ jobs:
         with:
           arch: x64
 
+      - name: Resolve ggml submodule revision
+        id: ggml
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD:./ggml)" >> "$GITHUB_OUTPUT"
+
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: windows-unified
+
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo and textnorm
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            servers/ggml/build/textnorm
+          key: cargo-${{ runner.os }}-windows-unified-${{ hashFiles('third_party/zyphra-textnorm/Cargo.lock', 'third_party/zyphra-textnorm/src/**', 'third_party/zyphra-textnorm/data/**') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-windows-vulkan-
+            cargo-${{ runner.os }}-
 
       - name: Install CUDA toolkit 12.8 build components
         shell: pwsh
@@ -78,6 +100,15 @@ jobs:
           "VULKAN_SDK=C:\VulkanSDK\$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
           "C:\VulkanSDK\$ver\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
+      - name: Cache unified build tree
+        uses: actions/cache@v4
+        with:
+          path: servers/ggml/build
+          key: win-unified-build-v1-${{ steps.ggml.outputs.sha }}-${{ hashFiles('servers/ggml/src/**', 'servers/ggml/CMakeLists.txt', '.github/workflows/windows-unified.yml') }}
+          restore-keys: |
+            win-unified-build-v1-${{ steps.ggml.outputs.sha }}-
+            win-vulkan-build-v2-${{ steps.ggml.outputs.sha }}-
+
       - name: Configure unified built-in-backend build
         shell: pwsh
         run: |
@@ -88,6 +119,8 @@ jobs:
             -DGGML_AVX2=ON `
             -DGGML_CUDA=ON `
             -DGGML_VULKAN=ON `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
             '-DCMAKE_CUDA_ARCHITECTURES=75;86;89;120' `
             '-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler'
 
