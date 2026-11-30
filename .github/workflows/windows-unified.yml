@@ -115,11 +115,12 @@ jobs:
         run: |
           # Build-tree caches can originate from a runner image with a different
           # absolute MSVC path. Keep reusable outputs, but force compiler discovery.
-          Remove-Item build/CMakeCache.txt -Force -ErrorAction SilentlyContinue
-          if (Test-Path build/CMakeFiles) {
-            Get-ChildItem build/CMakeFiles -Recurse -File -Include `
-              'CMakeCCompiler.cmake','CMakeCXXCompiler.cmake','CMakeCUDACompiler.cmake' |
+          if (Test-Path build) {
+            Get-ChildItem build -Recurse -File -Filter 'CMakeCache.txt' |
               Remove-Item -Force -ErrorAction SilentlyContinue
+            Get-ChildItem build -Recurse -File -Include `
+                'CMakeCCompiler.cmake','CMakeCXXCompiler.cmake','CMakeCUDACompiler.cmake' |
+                Remove-Item -Force -ErrorAction SilentlyContinue
           }
           cmake -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
