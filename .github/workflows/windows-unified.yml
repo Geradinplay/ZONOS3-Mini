@@ -38,7 +38,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or (Get-Item cuda-installer.exe).Length -lt 1GB) {
             throw 'CUDA local installer download failed'
           }
-          $components = 'nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8'
+          $components = 'nvcc_12.8 cuobjdump_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8'
           $process = Start-Process .\cuda-installer.exe -ArgumentList "-s $components" -PassThru
           if (-not $process.WaitForExit(1800000)) {
             $process.Kill($true)
@@ -47,6 +47,7 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "CUDA installer exited with $($process.ExitCode)" }
           $cuda = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8'
           if (-not (Test-Path "$cuda\bin\nvcc.exe")) { throw 'nvcc.exe was not installed' }
+          if (-not (Test-Path "$cuda\bin\cuobjdump.exe")) { throw 'cuobjdump.exe was not installed' }
           "CUDA_PATH=$cuda" | Out-File -FilePath $env:GITHUB_ENV -Append
           "$cuda\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
@@ -245,6 +246,9 @@ jobs:
           $output | Write-Host
           if ($exit -ne 0 -or $output -notmatch 'tts: [0-9]+ frames') {
             throw 'Portable original --cpu mode smoke test failed'
+          }
+          if (-not (Test-Path (Join-Path $dist 'gen.npy'))) {
+            throw 'Portable original --cpu mode did not write its output file'
           }
           Remove-Item (Join-Path $dist 'dummy-zonos3.gguf'),(Join-Path $dist 'gen.npy') -ErrorAction SilentlyContinue
 
