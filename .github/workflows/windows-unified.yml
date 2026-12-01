@@ -245,10 +245,11 @@ jobs:
 
           # CUDA 12.8 represents Blackwell SM 120 as the architecture-specific 120a target.
           $fatbin = & "$env:CUDA_PATH\bin\cuobjdump.exe" --list-elf $server 2>&1
+          $fatbinText = $fatbin -join "`n"
           $fatbin | Set-Content (Join-Path $dist 'CUDA-ARCHITECTURES.txt') -Encoding UTF8
           $fatbin | Write-Host
-          if ($fatbin -notmatch 'sm_75') { throw 'Packaged server does not contain SM 75 code for RTX 2060' }
-          if ($fatbin -notmatch 'sm_120a') { throw 'Packaged server does not contain SM 120 code for RTX 5060 Ti' }
+          if ($fatbinText -notmatch 'sm_75') { throw 'Packaged server does not contain SM 75 code for RTX 2060' }
+          if ($fatbinText -notmatch 'sm_120a') { throw 'Packaged server does not contain SM 120 code for RTX 5060 Ti' }
 
           # Record every PE dependency and ensure each non-system import is included in the ZIP.
           $report = Join-Path $dist 'DEPENDENCIES.txt'
