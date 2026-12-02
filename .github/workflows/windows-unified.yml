@@ -247,7 +247,7 @@ jobs:
           $fatbin = & "$env:CUDA_PATH\bin\cuobjdump.exe" --list-elf $server 2>&1
           $fatbinText = $fatbin -join "`n"
           $fatbin | Set-Content (Join-Path $dist 'CUDA-ARCHITECTURES.txt') -Encoding UTF8
-          $fatbin | Write-Host
+          ($fatbin | Select-String -Pattern 'sm_(75|86|89|120a)' | Select-Object -First 8) | Write-Host
           if ($fatbinText -notmatch 'sm_75') { throw 'Packaged server does not contain SM 75 code for RTX 2060' }
           if ($fatbinText -notmatch 'sm_120a') { throw 'Packaged server does not contain SM 120 code for RTX 5060 Ti' }
 
@@ -298,9 +298,12 @@ jobs:
             $env:PATH=$oldPath; $env:CUDA_PATH=$oldCuda; $env:VULKAN_SDK=$oldVk
             $env:CUDA_VISIBLE_DEVICES=$oldVisible; $env:GGML_DISABLE_VULKAN=$oldDisableVk
           }
+          $outputText = $output -join "`n"
+          @("exit_code=$exit", $outputText) |
+            Set-Content (Join-Path $dist 'CPU-SMOKE.txt') -Encoding UTF8
           $output | Write-Host
-          if ($exit -ne 0 -or $output -notmatch 'tts: [0-9]+ frames') {
-            throw 'Portable original --cpu mode smoke test failed'
+          if ($exit -ne 0 -or $outputText -notmatch 'tts: [0-9]+ frames') {
+            throw "Portable original --cpu mode smoke test failed (exit $exit)"
           }
           if (-not (Test-Path (Join-Path $dist 'gen.npy'))) {
             throw 'Portable original --cpu mode did not write its output file'
@@ -310,9 +313,15 @@ jobs:
           Compress-Archive -Path "$dist\*" -DestinationPath zonos3-windows-x64-unified.zip -Force
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: zonos3-windows-x64-unified
-          path: servers/ggml/zonos3-windows-x64-unified.zip
+          path: |
+            servers/ggml/zonos3-windows-x64-unified.zip
+            servers/ggml/dist-unified/CUDA-ARCHITECTURES.txt
+            servers/ggml/dist-unified/DEPENDENCIES.txt
+            servers/ggml/dist-unified/CPU-SMOKE.txt
+          if-no-files-found: warn
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/unified-v')
