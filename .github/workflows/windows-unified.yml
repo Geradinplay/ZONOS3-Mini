@@ -112,7 +112,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: servers/ggml/build
-          key: win-unified-build-v2-${{ steps.msvc.outputs.id }}-${{ steps.ggml.outputs.sha }}-${{ hashFiles('servers/ggml/src/**', 'servers/ggml/CMakeLists.txt', '.github/workflows/windows-unified.yml') }}
+          key: win-unified-build-v2-${{ steps.msvc.outputs.id }}-${{ steps.ggml.outputs.sha }}-cuda-75-86-89-120-${{ hashFiles('servers/ggml/src/**', 'servers/ggml/CMakeLists.txt') }}
           restore-keys: |
             win-unified-build-v2-${{ steps.msvc.outputs.id }}-${{ steps.ggml.outputs.sha }}-
 
@@ -264,7 +264,14 @@ jobs:
                 $name = $Matches[1]
                 $bundled = Test-Path (Join-Path $dist $name)
                 $system = Test-Path (Join-Path $env:SystemRoot "System32\$name")
-                if (-not $bundled -and -not $system) { [void]$missing.Add($name) }
+                # API-set DLL names are virtual Windows contracts resolved by the
+                # loader, not files in System32. nvcuda.dll is supplied only by the
+                # NVIDIA display driver and must never be redistributed in the ZIP.
+                $systemContract = $name -match '^(api|ext)-ms-win-'
+                $displayDriver = $name -ieq 'nvcuda.dll'
+                if (-not $bundled -and -not $system -and -not $systemContract -and -not $displayDriver) {
+                  [void]$missing.Add($name)
+                }
               }
             }
           }
