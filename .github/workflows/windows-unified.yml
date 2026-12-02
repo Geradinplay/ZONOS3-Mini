@@ -141,6 +141,39 @@ jobs:
           path: servers/ggml/build
           key: ${{ steps.build-cache.outputs.cache-primary-key }}
 
+      - name: Cache portable CPU and Vulkan build tree
+        id: no-cuda-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: servers/ggml/build-no-cuda
+          key: win-no-cuda-build-v1-${{ steps.msvc.outputs.id }}-${{ steps.ggml.outputs.sha }}-${{ hashFiles('servers/ggml/src/**', 'servers/ggml/CMakeLists.txt') }}
+          restore-keys: |
+            win-no-cuda-build-v1-${{ steps.msvc.outputs.id }}-${{ steps.ggml.outputs.sha }}-
+
+      - name: Configure portable CPU and Vulkan build
+        shell: pwsh
+        run: |
+          cmake -B build-no-cuda -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=OFF `
+            -DGGML_NATIVE=OFF `
+            -DGGML_AVX2=ON `
+            -DGGML_FMA=ON `
+            -DGGML_CUDA=OFF `
+            -DGGML_VULKAN=ON `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build portable CPU and Vulkan executables
+        run: cmake --build build-no-cuda --config Release --target zonos3-server zonos3-cli --parallel 2
+
+      - name: Save portable CPU and Vulkan build tree
+        if: success() && steps.no-cuda-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: servers/ggml/build-no-cuda
+          key: ${{ steps.no-cuda-cache.outputs.cache-primary-key }}
+
       - name: Package one ZIP
         shell: pwsh
         run: |
@@ -150,8 +183,13 @@ jobs:
             Where-Object { $_.FullName -notmatch '[\\/]CMakeFiles[\\/]' } |
             ForEach-Object { Copy-Item $_.FullName (Join-Path $dist $_.Name) -Force }
 
-          # CUDA user-mode runtime is bundled. nvcuda.dll remains supplied by the NVIDIA driver;
-          # failure to load it is harmless when CPU or Vulkan is selected.
+          $noCudaServer = Get-ChildItem build-no-cuda -Recurse -Filter 'zonos3-server.exe' | Select-Object -First 1
+          $noCudaCli = Get-ChildItem build-no-cuda -Recurse -Filter 'zonos3-cli.exe' | Select-Object -First 1
+          if (-not $noCudaServer -or -not $noCudaCli) { throw 'Portable no-CUDA executables were not built' }
+          Copy-Item $noCudaServer.FullName (Join-Path $dist 'zonos3-server-no-cuda.exe') -Force
+          Copy-Item $noCudaCli.FullName (Join-Path $dist 'zonos3-cli-no-cuda.exe') -Force
+
+          # CUDA user-mode runtime is bundled. nvcuda.dll remains supplied by the NVIDIA driver.
           Get-ChildItem "$env:CUDA_PATH\bin" -File |
             Where-Object { $_.Name -match '^(cudart|cublas|cublasLt|nvJitLink).*\.dll$' } |
             Copy-Item -Destination $dist -Force
@@ -192,27 +230,40 @@ jobs:
           $oldCuda = $env:CUDA_VISIBLE_DEVICES
           $oldVk = $env:GGML_VK_VISIBLE_DEVICES
           $oldDisableVk = $env:GGML_DISABLE_VULKAN
+          $oldServerBin = $env:ZONOS3_SERVER_BIN
           try {
             switch ($Backend) {
-              'cpu' { & "$PSScriptRoot\start-zonos3.ps1" -Cpu @Remaining }
+              'cpu' {
+                $env:ZONOS3_SERVER_BIN = "$PSScriptRoot\zonos3-server-no-cuda.exe"
+                $env:GGML_DISABLE_VULKAN = '1'
+                & "$PSScriptRoot\start-zonos3.ps1" -Cpu @Remaining
+              }
               'cuda' {
                 $env:CUDA_VISIBLE_DEVICES = "$Device"
                 $env:GGML_DISABLE_VULKAN = '1'
                 & "$PSScriptRoot\start-zonos3.ps1" -Gpu @Remaining
               }
               'vulkan' {
-                $env:CUDA_VISIBLE_DEVICES = '-1'
+                $env:ZONOS3_SERVER_BIN = "$PSScriptRoot\zonos3-server-no-cuda.exe"
                 $env:GGML_VK_VISIBLE_DEVICES = "$Device"
                 Remove-Item Env:GGML_DISABLE_VULKAN -ErrorAction SilentlyContinue
                 & "$PSScriptRoot\start-zonos3.ps1" -Gpu @Remaining
               }
-              default { & "$PSScriptRoot\start-zonos3.ps1" -Gpu @Remaining }
+              default {
+                if (Test-Path "$env:SystemRoot\System32\nvcuda.dll") {
+                  & "$PSScriptRoot\start-zonos3.ps1" -Gpu @Remaining
+                } else {
+                  $env:ZONOS3_SERVER_BIN = "$PSScriptRoot\zonos3-server-no-cuda.exe"
+                  & "$PSScriptRoot\start-zonos3.ps1" -Gpu @Remaining
+                }
+              }
             }
             exit $LASTEXITCODE
           } finally {
             $env:CUDA_VISIBLE_DEVICES = $oldCuda
             $env:GGML_VK_VISIBLE_DEVICES = $oldVk
             $env:GGML_DISABLE_VULKAN = $oldDisableVk
+            $env:ZONOS3_SERVER_BIN = $oldServerBin
           }
           '@ | Set-Content (Join-Path $dist 'start-zonos3-unified.ps1') -Encoding UTF8
           '@echo off
@@ -228,7 +279,9 @@ jobs:
             start-zonos3-unified.bat -Backend cuda -Device 0
             start-zonos3-unified.bat -Backend vulkan -Device 0
 
-          The original server is unchanged. The wrapper maps these options to
+          The original server is unchanged. CUDA uses the full CPU+CUDA+Vulkan
+          executable. CPU and Vulkan use the CPU+Vulkan executable so they also
+          work on systems without an NVIDIA driver. The wrapper maps selection to
           --cpu/--gpu, CUDA_VISIBLE_DEVICES and GGML_VK_VISIBLE_DEVICES.
 
           Models belong in .\models (not included in this archive).
@@ -240,8 +293,11 @@ jobs:
         run: |
           $dist = Join-Path $PWD 'dist-unified'
           $server = Join-Path $dist 'zonos3-server.exe'
-          $cli = Join-Path $dist 'zonos3-cli.exe'
-          if (-not (Test-Path $server) -or -not (Test-Path $cli)) { throw 'Packaged server/CLI not found' }
+          $cli = Join-Path $dist 'zonos3-cli-no-cuda.exe'
+          $noCudaServer = Join-Path $dist 'zonos3-server-no-cuda.exe'
+          if (-not (Test-Path $server) -or -not (Test-Path $cli) -or -not (Test-Path $noCudaServer)) {
+            throw 'Packaged full/no-CUDA executables not found'
+          }
 
           # CUDA 12.8 represents Blackwell SM 120 as the architecture-specific 120a target.
           $fatbin = & "$env:CUDA_PATH\bin\cuobjdump.exe" --list-elf $server 2>&1
@@ -279,6 +335,13 @@ jobs:
           foreach ($required in @('cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll','vulkan-1.dll')) {
             if (-not (Test-Path (Join-Path $dist $required))) { throw "Required portable runtime missing: $required" }
           }
+          $noCudaImports = @(
+            (& dumpbin.exe /DEPENDENTS $cli 2>&1),
+            (& dumpbin.exe /DEPENDENTS $noCudaServer 2>&1)
+          ) -join "`n"
+          if ($noCudaImports -match '(?i)nvcuda|cudart|cublas') {
+            throw 'Portable CPU/Vulkan executables unexpectedly import CUDA libraries'
+          }
 
           # Simulate a clean Windows process: only the packaged directory and Windows
           # system directories are searchable; no Toolkit/SDK paths or GPU are exposed.
@@ -291,7 +354,7 @@ jobs:
             $env:CUDA_VISIBLE_DEVICES = '-1'
             $env:GGML_DISABLE_VULKAN = '1'
             Push-Location $dist
-            $output = & .\zonos3-cli.exe .\dummy-zonos3.gguf --cpu --tts 'Portable CPU smoke test' gen.npy --max 8 --greedy 2>&1
+            $output = & .\zonos3-cli-no-cuda.exe .\dummy-zonos3.gguf --cpu --tts 'Portable CPU smoke test' gen.npy --max 8 --greedy 2>&1
             $exit = $LASTEXITCODE
             Pop-Location
           } finally {
