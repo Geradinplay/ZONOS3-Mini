@@ -179,9 +179,26 @@ jobs:
         run: |
           $dist = Join-Path $PWD 'dist-unified'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
-          Get-ChildItem build -Recurse -File -Include '*.exe','*.dll' |
-            Where-Object { $_.FullName -notmatch '[\\/]CMakeFiles[\\/]' } |
-            ForEach-Object { Copy-Item $_.FullName (Join-Path $dist $_.Name) -Force }
+
+          # Match the project's production release package. Copying every EXE also
+          # included test programs, each statically carrying the CUDA backend, and
+          # made the release asset exceed GitHub's 2 GiB limit.
+          $productionExecutables = @(
+            'zonos3-server.exe',
+            'zonos3-cli.exe',
+            'zac-encoder-cli.exe',
+            'ssl-encoder-cli.exe',
+            'spk-encoder-cli.exe',
+            'zac-cli.exe',
+            'quantize-cli.exe'
+          )
+          foreach ($name in $productionExecutables) {
+            $binary = Get-ChildItem build -Recurse -File -Filter $name |
+              Where-Object { $_.FullName -notmatch '[\\/]CMakeFiles[\\/]' } |
+              Select-Object -First 1
+            if (-not $binary) { throw "Production executable was not built: $name" }
+            Copy-Item $binary.FullName (Join-Path $dist $name) -Force
+          }
 
           $noCudaServer = Get-ChildItem build-no-cuda -Recurse -Filter 'zonos3-server.exe' | Select-Object -First 1
           $noCudaCli = Get-ChildItem build-no-cuda -Recurse -Filter 'zonos3-cli.exe' | Select-Object -First 1
@@ -374,6 +391,11 @@ jobs:
           Remove-Item (Join-Path $dist 'dummy-zonos3.gguf'),(Join-Path $dist 'gen.npy') -ErrorAction SilentlyContinue
 
           Compress-Archive -Path "$dist\*" -DestinationPath zonos3-windows-x64-unified.zip -Force
+          $archive = Get-Item zonos3-windows-x64-unified.zip
+          "Release archive: {0:N0} bytes ({1:N2} GiB)" -f $archive.Length, ($archive.Length / 1GB) | Write-Host
+          if ($archive.Length -ge 2147483648) {
+            throw "Release archive is $($archive.Length) bytes; GitHub assets must be smaller than 2 GiB"
+          }
 
       - uses: actions/upload-artifact@v4
         if: always()
